@@ -4,11 +4,12 @@ on:
   schedule:
     # सोमवार से शुक्रवार शाम 4:00 PM IST (10:30 AM UTC)
     - cron: '30 10 * * 1-5'
-  workflow_dispatch:  # इसे दबाकर आप कभी भी मैनुअली टेस्ट कर सकते हैं
+  workflow_dispatch:
 
 jobs:
   scan:
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-22.04
+    timeout-minutes: 15
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
