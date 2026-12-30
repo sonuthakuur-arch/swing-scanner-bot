@@ -24,7 +24,6 @@ def get_nifty500_symbols():
         return symbols
     except Exception as e:
         print(f"Nifty 500 CSV fetch failed ({e}), using backup list.")
-        # बैकअप लिस्ट (अगर कभी NSE सर्वर ब्लॉक करे)
         return [
             "RELIANCE.NS", "TCS.NS", "HDFCBANK.NS", "INFY.NS", "ICICIBANK.NS",
             "SBIN.NS", "BHARTIARTL.NS", "ITC.NS", "KOTAKBANK.NS", "LT.NS",
@@ -74,7 +73,7 @@ def calculate_rsi(series, period=14):
     rs = gain / loss
     return 100 - (100 / (1 + rs))
 
-# 4. एक स्टॉक को स्कैन करने का फ़ंक्शन
+# 4. एक स्टॉक को स्कैन करने का फ़ंक्शन (टाइट फ़िल्टर)
 def check_stock(symbol):
     try:
         df = yf.download(symbol, period="1y", interval="1d", progress=False, threads=False)
@@ -101,40 +100,45 @@ def check_stock(symbol):
         vol = float(today["Volume"])
         vol_avg = float(today["Vol_Avg20"])
 
-        if vol_avg <= 0:
+        if vol_avg <= 0 or close < 100:
             return None
 
         vol_ratio = vol / vol_avg
+        # बहुत ज़्यादा वॉल्यूम (10x+) वाले न्यूज़-ड्रिवन स्टॉक हटाएँ
+        if vol_ratio > 10.0:
+            return None
+
         swing_low = float(df["Low"].iloc[-10:].min())
         sl = round(swing_low, 2)
         risk = close - sl
 
-        if risk <= 0 or (risk / close) > 0.08:
-            sl = round(close * 0.96, 2)
+        if risk <= 0 or (risk / close) > 0.06:
+            sl = round(close * 0.95, 2)  # डिफ़ॉल्ट 5% SL
             risk = close - sl
 
+        risk_pct = (risk / close) * 100
         target = round(close + (2 * risk), 2)
         clean_name = symbol.replace(".NS", "")
 
-        # #1. ट्रेंड फॉलोइंग सेटअप
+        # #1. ट्रेंड फॉलोइंग सेटअप (टाइट: RSI 50–64 + Vol >= 2.0x)
         if (close > ema50 and close > ema200 and ema50 > ema200
-                and 45 <= rsi <= 65 and vol_ratio >= 1.2):
+                and 50 <= rsi <= 64 and vol_ratio >= 2.0):
             text = (
                 f"*{clean_name}* | CMP: ₹{close:.2f}\n"
-                f"• SL: ₹{sl:.2f} | Target: ₹{target:.2f}\n"
+                f"• SL: ₹{sl:.2f} (-{risk_pct:.1f}%) | Target: ₹{target:.2f}\n"
                 f"• RSI: {rsi:.1f} | Vol: {vol_ratio:.1f}x"
             )
-            return ("trend", text)
+            return ("trend", vol_ratio, text)
 
-        # #2. बॉटम रिवर्सल सेटअप
+        # #2. बॉटम रिवर्सल सेटअप (टाइट: Vol >= 1.8x + हरी क्लोज़िंग)
         elif (prev_rsi < 40 and rsi > prev_rsi and rsi >= 35
-              and close >= float(prev["Close"]) and vol_ratio >= 1.1):
+              and close >= float(prev["Close"]) and vol_ratio >= 1.8):
             text = (
                 f"*{clean_name}* | CMP: ₹{close:.2f}\n"
-                f"• SL: ₹{sl:.2f} | Target: ₹{target:.2f}\n"
+                f"• SL: ₹{sl:.2f} (-{risk_pct:.1f}%) | Target: ₹{target:.2f}\n"
                 f"• RSI: {rsi:.1f} (↑) | Vol: {vol_ratio:.1f}x"
             )
-            return ("reversal", text)
+            return ("reversal", vol_ratio, text)
 
         return None
     except Exception:
@@ -150,24 +154,31 @@ def scan_stocks():
         for future in as_completed(futures):
             res = future.result()
             if res:
-                category, text = res
+                category, vol_ratio, text = res
                 if category == "trend":
-                    trend_picks.append(text)
+                    trend_picks.append((vol_ratio, text))
                 else:
-                    reversal_picks.append(text)
+                    reversal_picks.append((vol_ratio, text))
+
+    # सबसे ज़्यादा वॉल्यूम वाले स्टॉक्स को सबसे ऊपर रखें
+    trend_picks.sort(key=lambda x: x[0], reverse=True)
+    reversal_picks.sort(key=lambda x: x[0], reverse=True)
+
+    trend_texts = [x[1] for x in trend_picks]
+    reversal_texts = [x[1] for x in reversal_picks]
 
     ist = pytz.timezone("Asia/Kolkata")
     date_str = datetime.now(ist).strftime("%d %b %Y")
-    header = f"📌 *डेली निफ्टी 500 स्विंग स्कैन ({date_str})*"
+    header = f"📌 *डेली निफ्टी 500 स्विंग स्कैन - टॉप फ़िल्टर ({date_str})*"
 
-    if not trend_picks and not reversal_picks:
-        send_telegram_chunk(f"{header}\n\nआज किसी स्टॉक में साफ़ स्विंग सेटअप नहीं मिला।")
+    if not trend_texts and not reversal_texts:
+        send_telegram_chunk(f"{header}\n\nआज टाइट फ़िल्टर पर किसी स्टॉक में साफ़ सेटअप नहीं मिला।")
     else:
-        send_long_telegram(header, trend_picks, "🟢 *ट्रेंड फॉलोइंग (50/200 EMA के ऊपर)*")
-        send_long_telegram(header, reversal_picks, "🔄 *बॉटम रिवर्सल / बाउंस सेटअप*")
+        send_long_telegram(header, trend_texts, "🟢 *ट्रेंड फॉलोइंग (Vol 2x–10x | RSI 50–64)*")
+        send_long_telegram(header, reversal_texts, "🔄 *बॉटम रिवर्सल / बाउंस (Vol 1.8x–10x)*")
         send_telegram_chunk("⚠️ *नोट:* ट्रेड लेने से पहले चार्ट और न्यूज़ खुद एक बार चेक कर लें।")
 
-    print(f"Scan completed! Trend: {len(trend_picks)}, Reversal: {len(reversal_picks)}")
+    print(f"Scan completed! Trend: {len(trend_texts)}, Reversal: {len(reversal_texts)}")
 
 if __name__ == "__main__":
     scan_stocks()
